@@ -1,0 +1,434 @@
+# Waven for Home Assistant
+
+Cloud-quality speech for Home Assistant's Assist — your own **cloned voice**,
+**streaming multilingual** transcription, and **per-pipeline model choice** —
+running on Waven's GPUs so an HA Green or a Pi 4 doesn't need an NVIDIA box in
+the closet.
+
+> **The wedge:** say a French sentence into an English Assist pipeline and watch
+> the transcript keep up; have HA read the kids a bedtime story in your own
+> voice. Nabu Casa Cloud can't do either at any price.
+
+Wake word, voice activity detection and intent matching stay **local**. Only the
+post-wake utterance (transcribed) and the response text (synthesised) ever reach
+Waven. See [`docs/home-assistant-integration-spec.md`](https://github.com/bobbaboui/waven.ai/blob/main/docs/home-assistant-integration-spec.md)
+for the full product rationale, competitive framing, and latency budget.
+
+## Two ways to install
+
+| | [`custom_components/waven/`](./custom_components/waven) | [`waven-wyoming-proxy/`](https://github.com/bobbaboui/waven.ai/tree/main/homeassistant/waven-wyoming-proxy) |
+|---|---|---|
+| **What** | Native HACS integration (runs inside HA) | Standalone Wyoming add-on / Docker image |
+| **For** | Most people — five clicks, full options | Privacy-minded, HA Core in a venv, or non-HA Wyoming clients (Rhasspy) |
+| **STT** | **Streaming** WebSocket (partials decode live) | Batch (single final transcript per utterance) |
+| **Voice routing** | Per-response-category hybrid policy + per-call override | Single default voice |
+| **Daily cap + audit card** | Yes, in HA with notifications | Process-local cap |
+| **Setup** | Settings → Devices & Services → **Waven** → paste key | Add-on Store → add our repository → install → Wyoming Protocol |
+
+Both speak to the same Waven account and the same minute pool. Pick the
+integration unless you specifically want our code out of HA's process.
+
+### Custom integration (recommended)
+
+1. Add this repository as a [HACS](https://hacs.xyz) custom repository (category
+   *Integration*), install **Waven**, and restart Home Assistant.
+2. **Settings → Devices & Services → Add Integration → Waven**, paste your
+   `wvn_…` API key (from the Waven dashboard). We validate it and show your tier.
+3. Open the integration's **Configure** panel to assign voices per response
+   category, choose the STT model, and set the daily cap.
+4. In your **Assist pipeline**, pick *Waven* for speech-to-text and
+   text-to-speech.
+
+> **One-time prerequisite:** make sure the Waven account has accepted the
+> current Terms of Service and Privacy Policy in the dashboard
+> (<https://waven.ai/dashboard>). **Text-to-speech (HTTP 428) and
+> speech-to-text (streaming close 1008 `consent_required`) are blocked until
+> the terms are accepted** — the integration posts a Home Assistant
+> notification with that link the first time it happens.
+>
+> A **restricted (scoped) API key** needs `account:read`, `tts:generate`,
+> `stt:stream`, `stt:transcribe` and `voices:read`. A missing scope is reported
+> as its own notification naming the scope; it does not start re-authentication,
+> since the same key would be refused again.
+
+### Wyoming add-on
+
+1. **Settings → Add-ons → Add-on Store → ⋮ → Repositories**, add
+   `https://github.com/waven-ai/waven-wyoming-proxy` — a Home Assistant add-on
+   repository — then install **Waven Wyoming Proxy** from the store.
+2. Paste your `wvn_…` API key in the add-on's **Configuration** tab, pick a
+   default voice, and start it.
+3. **Settings → Devices & Services → Add Integration → Wyoming Protocol**,
+   host = the add-on, port = `10300`; select the STT and TTS services it
+   advertises in your Assist pipeline.
+
+Every option, the plain-Docker path, and the manual `/addons`-copy fallback are
+in [`waven-wyoming-proxy/README.md`](https://github.com/bobbaboui/waven.ai/blob/main/homeassistant/waven-wyoming-proxy/README.md).
+
+## Voice cloning — the hybrid policy
+
+> **0.3.0 is a required update.** The Waven server retired OmniVoice, the
+> cloning engine 0.2.0 and older use, and refuses it with HTTP 400
+> `model_retired` — on an old release every cloned-voice response is silent.
+> 0.3.0 routes clones to Chatterbox; nothing needs reconfiguring. See
+> [`CHANGELOG.md`](./CHANGELOG.md).
+
+Cloning (Chatterbox) is heavier than the stock Kokoro voices, so by default the
+integration routes by **response category** to keep first impressions snappy:
+
+| Response type | Default voice | Why |
+|---|---|---|
+| Quick acks ("OK", "Done") | Kokoro stock | Must feel instant. |
+| Confirmations ("Turning off the kitchen lights") | Kokoro stock | Sub-second matters here. |
+| Long announcements (morning briefing, bedtime story) | Your cloned voice | The ~600 ms clone overhead amortises over a long utterance — this is the magic moment. |
+| Errors | Kokoro stock | Errors should be instant. |
+
+Assign each slot in the **Configure** panel. You can also override per call with
+the standard `voice:` option on `tts.speak` (e.g. `gallery:<your-voice-id>`), or
+set every slot to your clone if you want it always.
+
+A cloned voice speaks the 23 languages Chatterbox Multilingual supports (ar, da,
+de, el, en, es, fi, fr, he, hi, it, ja, ko, ms, nl, no, pl, pt, ru, sv, sw, tr,
+zh). Any other pipeline language is sent as `Auto`.
+
+The device also exposes four **Voice** select entities and a **Daily voice cap**
+number entity. Changes take effect immediately. Connection and pipeline options
+(API key, region, STT mode/language, TTS format) reload the entry.
+
+### Automation services
+
+`waven.speak` takes `message`, `media_player_entity_id`, optional `category`
+(`ack`, `confirmation`, `announcement`, `error`) and optional `voice`
+(`kokoro:<speaker>` or `gallery:<voice-id>`). It uses the household's TTS entity,
+category routing and cap, with core `tts.speak` handling playback. Each call
+requests fresh synthesis; actual usage is recorded once by the TTS entity.
+
+`waven.transcribe` takes exactly one `media_id` (a `media-source://` identifier)
+or HTTP(S) `url`, optional `language`, and `model` (`auto`, `parakeet`, `voxtral`).
+Uploads are bounded to 25 MiB. It returns `{entry_id, text, audio_seconds, model}`
+and fires `waven_transcription` with the same fields; use `response_variable`
+in automations. The event and response include transcript text, while the local
+audit remains metadata-only. A completed file can cross the daily cap because
+its duration is not known before transcription; subsequent requests are blocked.
+
+**Reloads mid-request.** Changing connection or pipeline options reloads the
+entry, which cancels any service call in flight. `waven.transcribe` is safe to
+retry: it is stopped before anything is transcribed, recorded or billed, and
+raises "Waven entry reloaded during the request; retry". `waven.speak` cannot
+promise that — the reload can land after the announcement was synthesized and
+played — so it raises "…the announcement may already have played — retry only
+if it did not". Audio that already exists is charged once, and its usage is
+recorded on the reloaded household rather than lost.
+
+Both services accept `entry_id` or `device_id`. Select one explicitly when more
+than one household is loaded. Missing/ambiguous targets and an exhausted local
+cap raise a Home Assistant error. The number entity controls only the local cap;
+**Server household voice cap** shows the calling key's separate UTC-day cap in
+minutes, with `used_seconds`, `scope` and `uncapped` attributes. It is unavailable
+on older backends or failed audit polls. An uncapped key has an unknown numeric
+state with `uncapped: true`; missing Redis usage remains `null`.
+
+```yaml
+action: waven.speak
+data:
+  message: Dinner is ready.
+  category: announcement
+  media_player_entity_id: media_player.kitchen
+```
+
+```yaml
+action: waven.transcribe
+data:
+  media_id: media-source://media_source/local/command.wav
+  model: parakeet
+  language: en
+response_variable: transcription
+```
+
+## The daily cap (a hard safety rail)
+
+A stuck microphone or a runaway capture automation could otherwise stream hours
+of audio. The integration enforces a **hard per-household daily cap** (default
+30 min combined STT + TTS, adjustable). At 80 % it posts a Home Assistant
+notification; at 100 % cloud voice **pauses until local midnight** — but your
+automations keep running and your lights still turn off. The cap, the usage
+accounting, and the "what did Waven hear?" audit card live **in Home Assistant**,
+along with persistent storage and notifications. The backend also supports an
+optional daily backstop keyed on the API-key row, resetting at **UTC midnight**.
+Existing keys have no server cap; the local setting is not automatically synced
+to the backend. The two caps have independent day boundaries.
+
+## "Why not just run Whisper locally?"
+
+- **Speed on Pi-class hardware is bad.** Whisper-tiny on a Pi 4 is several times
+  slower than real time for noisy utterances; the user notices every command.
+- **Quality on Pi-class hardware is bad.** Whisper-tiny WER on conversational
+  speech with a mid-quality mic is well above 10 %; commands miss often enough
+  that people give up.
+- **Local voice cloning doesn't exist.** Local TTS is Piper-class — no
+  open-weight cloning model runs comfortably on a Pi.
+
+"Whisper-large on a 3090 in the closet" is a fine answer — for the small,
+technical audience that already built it. This integration is for everyone else:
+cloud-quality voice without the GPU.
+
+## Privacy
+
+- **What never leaves the house:** wake-word audio, VAD audio between wake
+  events, intent decisions, sensor/automation state, your device list.
+- **Retention:** the utterance audio Home Assistant sends to the speech-to-text
+  endpoints it uses is **never stored** on Waven's servers — it is held only for
+  the length of the request (in memory, or in a temporary file the server
+  deletes when the request ends) and never written to Waven's output cache.
+  Synthesized responses sit in Waven's standard 72-hour output cache. Turning
+  off *Allow Waven's short-term audio cache* in options stamps every request
+  with `X-Waven-Retain-Audio: false`, **which the backend enforces**: each
+  flagged clip is deleted as soon as Home Assistant has downloaded it, and a
+  clip that is never downloaded is removed by the hourly server-side cleanup
+  sweep — normally within minutes of that sweep, and in the worst case a little
+  over an hour after it was rendered. The trade-off rides on the same switch:
+  because the clip is gone after the first download, a response whose download
+  is interrupted is lost (not retried) rather than kept, and Home Assistant
+  stays silent for that one utterance. Reference audio for cloned voices you
+  saved to your gallery is user-managed persistent storage and is not affected
+  by this toggle — delete the voice in the dashboard to remove it. (See
+  `const.RETENTION_HEADER` and `backend/app/request_source.py`.)
+- **Audit:** the *Recent voice requests* sensor exposes a local log (timestamp,
+  model, duration) so you can answer "what did Waven hear last night?" without
+  leaving HA.
+
+## For developers
+
+```
+homeassistant/
+├── custom_components/waven/    # the HACS integration (native HA stt/tts entities)
+├── waven-wyoming-proxy/        # the standalone Wyoming add-on / Docker image
+│   └── tests/                  # World C — HA-free Wyoming proxy tests
+├── hacs.json                   # HACS metadata (this dir is the integration repo root)
+├── pytest.ini                  # HA-free suite config (asyncio auto)
+├── tests/                      # World A — HA-free unit tests (api client + pure modules)
+└── tests_ha/                   # World B — HA-harness tests (config flow, coordinator, entities)
+```
+
+Tests run in **two environments that must stay separate** — the
+`pytest-homeassistant-custom-component` plugin and the synthetic-`waven`
+bootstrap in `tests/conftest.py` can't share one pytest session:
+
+```bash
+cd homeassistant
+
+# Create separate gitignored environments under the monorepo root.
+python3.12 -m venv ../.venv/ha-unit
+python3.12 -m venv ../.venv/ha-runtime
+
+# Worlds A + C — fast, no Home Assistant install (api client incl. its
+# WebSocket path, the Wyoming proxy, and the pure const/audio/quota/routing modules)
+../.venv/ha-unit/bin/pip install -r requirements-test.txt
+../.venv/ha-unit/bin/python -m pytest tests waven-wyoming-proxy/tests -q
+
+# World B — full HA runtime (config flow, coordinator, entities, diagnostics, setup)
+../.venv/ha-runtime/bin/pip install -r requirements-test-ha.txt
+../.venv/ha-runtime/bin/python -m pytest tests_ha -q
+```
+
+CI gates both as the `ha-integration-test` and `ha-runtime-test` jobs.
+
+### Endpoints used (all verified against `backend/app/routers`)
+
+| Purpose | Call |
+|---|---|
+| Validate key + tier + quota | `GET /api/v1/user` |
+| Probe optional support | `capabilities` in `GET /api/v1/user` (absent flags mean false) |
+| Server HA audit + key cap | `GET /api/v1/usage/ha-audit?from=&to=` (only when advertised) |
+| List cloned voices | `GET /api/v1/voice-gallery` |
+| TTS | `POST /api/v1/generate` (multipart) → `GET /api/v1/audio/{uid}/{file}` |
+| Streaming STT | `WS /api/v1/stt/transcribe/stream` (config frame → `pcm_f32le` frames → `{"type":"end"}`) |
+| Batch STT (service + proxy) | `POST /api/v1/stt/transcribe` (multipart) |
+
+Auth is `Authorization: Bearer wvn_…` on every call; every request also carries
+`X-Waven-Source` — the integration sends `home-assistant` and the Wyoming proxy
+sends `home-assistant-wyoming`. The backend allowlists both and folds them into a
+single `source="ha"` value on the `Generation` / `Transcription` row (any other
+or absent value stays `NULL`, the implicit dashboard/app/API bucket). That slice
+surfaces under `usage.source_breakdown.ha` in `GET /api/v1/user` — display-only,
+so it never gates admission or changes the shared STT+TTS quota pool.
+
+### Publishing (maintainers)
+
+The monorepo is the single source of truth; two **public GitHub** repos are
+downstream mirrors that HACS / GHCR consume:
+
+| Source (here) | GitHub repo | What runs there |
+|---|---|---|
+| `custom_components/waven/` + `hacs.json` + `README.md` | `waven-ai/home-assistant-waven` | `.github/workflows/validate.yml` (hassfest + HACS); HACS installs from its releases |
+| `waven-wyoming-proxy/` | `waven-ai/waven-wyoming-proxy` | `.github/workflows/build-image.yml` → multi-arch `ghcr.io/waven-ai/waven-wyoming-proxy` |
+
+Bump the version in `custom_components/waven/manifest.json` (integration) or
+`waven-wyoming-proxy/config.yaml` (proxy) to cut the next release. The test-only
+files (`tests/`, `tests_ha/`, `requirements-test*.txt`, `pytest.ini`) are pruned
+from the integration mirror.
+
+**Release ordering for 0.3.0 (integration) / 0.2.0 (proxy).** These are
+required releases: the backend's Chatterbox switch rejects `model=omnivoice`
+with a 400 `model_retired`, so every installed 0.2.0-or-older integration and
+0.1.1 proxy goes silent on cloned voices the moment that backend reaches prod.
+Publish both as soon as the Chatterbox backend is deployed (publishing earlier
+would send `model=chatterbox` to a backend that does not know it yet). The
+integration surfaces a persistent "update the integration" notification on a
+`model_retired` refusal; the proxy logs it.
+
+**Release ordering for 0.2.0.** Prefer deploying the D11 backend before the
+owner publishes the integration. Diagnostics now probes the account's
+`capabilities`; absent support reports false and the server cap sensor stays
+unavailable, so an older backend does not block setup. This replaces the 0.1.1
+build-time enforcement assertion. The proxy remains at its existing version;
+for any future proxy release, let GHCR finish building before advertising the
+version. `publish.sh` splits `--push` (tag) from `--advertise` (main) for that
+reason; see below.
+
+**How to push.** `scripts/ha-mirror/publish.sh` builds both mirror trees
+(prunes the test-only files, hoists the add-on's whole `.github/` to the mirror
+root, rewrites monorepo-relative links to GitHub URLs), verifies the
+versions/URLs agree with `--org`, and — only with `--push` — force-pushes one
+squashed commit plus a `v<version>` tag (and a GitHub release for the
+integration, which is what HACS lists). Without `--push` it is a dry run you
+can execute anywhere. It refuses to move an existing tag to different content,
+so a re-publish means a version bump, and it skips a push whose tree is already
+byte-identical to what is published. `all` publishes integration then proxy,
+matching the ordering above.
+
+The **proxy** publish is deliberately two invocations, because force-pushing
+that mirror's `main` *is* the act of advertising the version (Supervisor reads
+the add-on repository from its default branch, then pulls `<image>:<version>`).
+`--push` sends the tag, which starts the image build; `--advertise` moves
+`main`, and refuses unless `ghcr.io/<org>/waven-wyoming-proxy:<version>` is
+already **anonymously** pullable — the same request a household's Supervisor
+makes, so it catches both "the build isn't done" and "the package is still
+private".
+
+```bash
+scripts/ha-mirror/publish.sh                # dry run: build + verify + show plan
+scripts/ha-mirror/publish.sh integration --push       # main + tag + GitHub release
+scripts/ha-mirror/publish.sh proxy --push             # tag only -> starts the image build
+scripts/ha-mirror/publish.sh proxy --push --advertise # once the image is public: move main
+scripts/ha-mirror/publish.sh proxy --push --create    # also create a missing mirror repo
+```
+
+The proxy mirror `publish.sh` builds is a full Supervisor **add-on repository**:
+`repository.yaml` at the root with the add-on itself in a
+`waven-wyoming-proxy/` subdirectory (and the build workflow hoisted to the
+mirror root, where Actions reads it) — so households add the repo URL in the
+Add-on Store and install one-click. The layout is generated and verified by
+`build_proxy()`/`verify_proxy()`; nothing in this monorepo moves.
+
+**One-time after the first image push: make the GHCR package public.** A
+package created by a GitHub Actions push starts **private**, and nothing in
+`build-image.yml` changes that. Both documented ways to run the add-on — the
+Supervisor pulling it for a household, and the plain `docker run` in
+`waven-wyoming-proxy/README.md` — pull **anonymously**, so while the package is
+private every install fails with an opaque registry error (a `denied` /
+`manifest unknown` that names no permission problem) on the user's Pi, with the
+image sitting right there in the org. Flip it once, after the first successful
+`ghcr.io/waven-ai/waven-wyoming-proxy` push and **before** advertising the
+version: the package page → **Package settings → Danger Zone → Change
+visibility → Public**. It sticks across later pushes; only a brand-new package
+name needs it again.
+
+The mirrors are not wired into CI on purpose: nothing in the monorepo depends
+on them — the integration and proxy are fully tested here
+(`ha-integration-test` / `ha-runtime-test` in `.gitea/workflows/ci.yml`) — and
+a publish is a user-facing release that should follow the ordering above, not
+every merge to `main`. The `waven-ai` GitHub org and both mirror repos are live;
+version 0.1.1 was published on 2026-09-01.
+
+**Owner checklist: brands, 0.2.0 and HACS default store.** The four prepared
+PNGs and regeneration script are in [`docs/brand/ha/`](https://github.com/bobbaboui/waven.ai/blob/main/docs/brand/ha/).
+They remain outside the integration mirror. These external submissions and
+release commands are owner actions; none is run by the integration patch.
+
+1. From the monorepo root, optionally regenerate with
+   `node docs/brand/ha/generate.mjs`. In an owner checkout/fork of
+   [`home-assistant/brands`](https://github.com/home-assistant/brands), create
+   `custom_integrations/waven/` and copy only `icon.png`, `icon@2x.png`,
+   `logo.png`, `logo@2x.png` from `docs/brand/ha/` into it. Icons are 256/512
+   square; trimmed logos are 256/512 wide. Open a PR titled “Add Waven custom
+   integration brand assets” linking the public integration repository.
+   Follow the [brands contribution rules](https://github.com/home-assistant/brands#readme).
+2. Once the backend is deployed and local HA tests plus CI `ha-hassfest` are
+   green, run `scripts/ha-mirror/publish.sh integration` to review the dry-run
+   mirror, then `scripts/ha-mirror/publish.sh integration --push` to publish
+   0.2.0. `verify_integration` compares every integration source file's bytes
+   with the mirror (excluding generated Python caches), so new services,
+   translations and entity files cannot silently disappear.
+3. After the brands PR merges, remove `ignore: brands` from
+   `homeassistant/.github/workflows/validate.yml`, bump the integration manifest
+   to **0.2.1**, and repeat the dry run and integration `--push`. A published
+   0.2.0 tag cannot be moved to include the validation change.
+4. Set the public mirror metadata, for example:
+   `gh repo edit waven-ai/home-assistant-waven --description "Waven cloud speech-to-text and text-to-speech for Home Assistant" --add-topic home-assistant --add-topic hacs --add-topic custom-integration`.
+   Confirm a published GitHub release and green `hassfest` plus `hacs/action`
+   on the mirror, with the brands check enabled.
+5. In an owner fork of [`hacs/default`](https://github.com/hacs/default), add
+   `waven-ai/home-assistant-waven` to its `integration` JSON list in the
+   existing sorted order. Open the default-store PR linking the release,
+   brands PR and validation run. External review can take weeks and is outside
+   D11's critical path. Keep #484 open until its remaining brands/HACS asks
+   are completed; reference partial work as “addresses #484”.
+
+### Backend support
+
+`X-Waven-Source` attribution (a nullable `source` column on `Generation` /
+`Transcription` plus the `source_breakdown` block in `GET /api/v1/user`) is
+**wired** backend-side, and so is **`X-Waven-Retain-Audio` enforcement**: a
+flagged `/generate`, sync `/generate-long`, or async long-form TTS job stamps
+a `.noretain` sidecar next to the output
+file *before* the bytes are written (a stamp that fails is a 500 with no audio
+written — fail closed), the marker follows the clip through the mp3/ogg
+transcode, and `GET /audio` deletes clip + sidecar right after the first
+**complete** download.
+
+A **ranged** read (HTTP `Range`) deliberately does NOT burn the clip — a
+browser or media player probing the file must not be able to destroy it — so a
+ranged fetch leaves the clip to the sweep instead; neither HA client sends
+`Range`. A full download that dies mid-transfer *does* burn it (the server
+cannot tell a finished response from a dropped one), which is exactly why an
+interrupted TTS fetch costs one lost utterance rather than being retried:
+privacy over retention.
+
+Never-fetched flagged clips fall to the cleanup sweep: it removes them once
+they are older than `NO_RETAIN_AUDIO_TTL_MINUTES` (default 10) instead of the
+72-hour `AUDIO_TTL_HOURS`. Worst case at the defaults is **≈75 min**, not 10:
+10 (TTL) + `AUDIO_CLEANUP_MIN_INTERVAL_SECONDS` (3600, the minimum gap between
+sweeps) + one `CLEANUP_INTERVAL_SECONDS` (300) tick to notice that gap has
+elapsed. A sweep that stops running altogether is alerted on at 2 h
+(`CleanupWedged`). Orphan markers are only swept once they are older than that
+same backstop, so a marker stamped mid-request cannot be pulled out from under
+it. (See `backend/app/request_source.py`, `routers/audio.py`, `cleanup.py`.)
+
+The STT endpoints the HA clients use (sync `POST /api/v1/stt/transcribe`
+and the streaming WS) never persist utterance audio — it lives only for the
+length of the request, in memory or in an auto-deleted tempfile, and never
+reaches the output cache. Plain **async** transcription jobs submitted to
+`POST /api/v1/stt/transcribe/jobs` store uploads on the disk spool. A flagged
+upload expires after `NO_RETAIN_JOB_AUDIO_TTL_SECONDS` (default 600, bounded by
+the normal 1-hour TTL), and the cleanup sweep removes expired bytes. Workers
+also delete inputs after processing. Queued diarization keeps its separate
+spool policy. Gallery reference audio is user-managed persistent storage,
+out of scope for the toggle by design.
+
+`GET /api/v1/user` advertises static backend `capabilities` for retention,
+the household cap and `ha_audit`. `GET /api/v1/usage/ha-audit?from=&to=` returns
+only the account's HA event metadata (time, kind, model, seconds, characters,
+success), bounded to 31 days and 500 rows, with no transcript, IP or file path.
+Its `cap` block describes the calling API key's UTC-day cap and usage; a session
+has no household key. The integration continues to keep its local audit buffer.
+
+The optional server cap is stored as `api_keys.ha_daily_cap_seconds` (NULL means
+uncapped), with actual completed audio seconds counted per API-key row per UTC
+day. It gates `/generate`, sync `/stt/transcribe` and the STT WS for HA traffic.
+An exhausted cap returns HTTP 429 with `error.code: household_daily_cap`,
+`Retry-After` and `X-Waven-Cap-Scope: household`, or WS close 1008 with reason
+`household_daily_cap`. Redis errors let this convenience rail fail open;
+monthly quota checks keep their existing behaviour. In-flight requests can
+cross the server cap, and the source header is client-reported, so the local
+HA cap remains the rail that stops capture at its boundary.

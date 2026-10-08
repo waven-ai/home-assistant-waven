@@ -1,0 +1,58 @@
+transcribe:
+  fields:
+    entry_id:
+      selector:
+        config_entry:
+          integration: waven
+    device_id:
+      selector:
+        device:
+          integration: waven
+    media_id:
+      example: "media-source://media_source/local/command.wav"
+      selector:
+        text:
+    url:
+      example: "https://example.com/command.wav"
+      selector:
+        text:
+          type: url
+    language:
+      selector:
+        select:
+          options: [en, fr, de, es, it, pt]
+    model:
+      default: auto
+      selector:
+        select:
+          options: [auto, parakeet, voxtral]
+speak:
+  fields:
+    entry_id:
+      selector:
+        config_entry:
+          integration: waven
+    device_id:
+      selector:
+        device:
+          integration: waven
+    message:
+      required: true
+      example: "Dinner is ready."
+      selector:
+        text:
+          multiline: true
+    category:
+      default: confirmation
+      selector:
+        select:
+          options: [ack, confirmation, announcement, error]
+    voice:
+      example: "kokoro:af_heart"
+      selector:
+        text:
+    media_player_entity_id:
+      required: true
+      selector:
+        entity:
+          domain: media_player
